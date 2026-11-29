@@ -1,9 +1,12 @@
 import csv
 import gzip
 import imdb.models
+import logging
 import os
 import pandas as pd
+import signal
 import subprocess
+import sys
 import time
 import urllib.request
 
@@ -12,6 +15,8 @@ from django.db.models import Model
 from imdb.datasets import dataset_details
 from imdb.models import Title, Episode, Rating, Person, Role
 from typing import Any
+
+logger = logging.getLogger(__file__)
 
 
 class Command(BaseCommand):
@@ -26,28 +31,29 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args: Any, **options: Any) -> str | None:
+        signal.signal(signal.SIGINT, lambda signal, frame: sys.exit(0))
         for table in options["tables"]:
             self.populate_database(table)
 
-    def prune_datasets(self, Model: Model, df: pd.DataFrame) -> pd.DataFrame:
+    def prune_datasets(self, model: Model, df: pd.DataFrame) -> pd.DataFrame:
         """
-        prunes superflous rows from dataframe
+        prunes superfluous rows from dataframe
 
         Args:
-            Model:  database model related to the dataframe
+            model:  database model related to the dataframe
             df:     dataframe to prune
 
         Returns:
             pruned dataframe
         """
 
-        if Model == Title:
+        if model == Title:
             df = df.drop(
                 df[
                     ~df["titleType"].isin(["tvSeries", "tvEpisode", "short"])
                 ].index
             )
-        if Model == Episode:
+        if model == Episode:
             tconsts = list(Title.objects.values_list("tconst", flat=True))
 
             df = df.drop(
@@ -64,10 +70,10 @@ class Command(BaseCommand):
             #     query = Title.objects.filter(tconst=t)
             #     if not query.select_related("episode"):
             #         query.delete()
-        elif Model == Rating:
+        elif model == Rating:
             tconsts = list(Title.objects.values_list("tconst", flat=True))
             df = df.drop(df[~df["tconst"].isin(tconsts)].index)
-        elif Model == Role:
+        elif model == Role:
             tconsts = list(Title.objects.values_list("tconst", flat=True))
             nconsts = list(Person.objects.values_list("nconst", flat=True))
 
@@ -94,19 +100,19 @@ class Command(BaseCommand):
         return df
 
     def store_dataframe(
-        self, df: pd.DataFrame, Model: Model, details: dict[str, Any]
+        self, df: pd.DataFrame, model: Model, details: dict[str, Any]
     ) -> None:
         """
         insert dataframe rows into database
 
         Args:
             df:       dataframe to insert
-            Model:    database model to populate
+            model:    database model to populate
             details:  dataset meta data
         """
 
         df = df.replace({"\\N": None})
-        df = self.prune_datasets(Model, df)
+        df = self.prune_datasets(model, df)
 
         def eval_type(val, constructor):
             """
@@ -116,7 +122,7 @@ class Command(BaseCommand):
 
         entries = list(
             map(
-                lambda cols: Model(
+                lambda cols: model(
                     *[
                         eval_type(cols[i], constructor)
                         for i, constructor in enumerate(
@@ -128,9 +134,10 @@ class Command(BaseCommand):
             )
         )
 
-        self.stdout.write("Storing rows in database...")
-        Model.objects.bulk_create(
-            entries, batch_size=10000, ignore_conflicts=True
+        logger.info("Storing rows in database...")
+        # TODO: Use CSV file and SQL LOAD
+        model.objects.bulk_create(
+            entries, batch_size=600, ignore_conflicts=True
         )
 
     def get_dataset(self, details: dict[str, Any]) -> str:
@@ -154,7 +161,7 @@ class Command(BaseCommand):
             not os.path.exists(tmp_file)
             or time.time() - os.path.getmtime(tmp_file) > timeout
         ):
-            self.stdout.write(f"Downloading file {details['url']}")
+            logger.info("Downloading file %s", details["url"])
             urllib.request.urlretrieve(details["url"], tmp_file)
 
         return tmp_file
@@ -188,19 +195,25 @@ class Command(BaseCommand):
         ) / (1024**3)
         return avail_mem
 
-    def populate_table(self, Model: Model, details: dict[str, Any]) -> None:
+    def populate_table(self, model: Model, details: dict[str, Any]) -> None:
         """
         download tsv dataset, convert to dataframe, and insert into database
 
         Args:
-            Model:    database model to populate
+            model:    database model to populate
             details:  dataset meta data
         """
 
         tmp_file = self.get_dataset(details)
 
         with gzip.open(tmp_file, "r") as tsv_file:
-            self.stdout.write(f"Converting file {tmp_file} to dataframe...")
+            # No need to compensate for zero-indexing since first row is header
+            total_rows = 0
+            for total_rows, _ in enumerate(tsv_file):
+                pass
+            tsv_file.seek(0)
+
+            logger.info("Converting file %s to dataframe...", tmp_file)
             chunksize = 10**6
             chunks = pd.read_csv(
                 tsv_file,
@@ -209,29 +222,35 @@ class Command(BaseCommand):
                 dtype=str if not details["converters"] else None,
                 chunksize=chunksize,
                 converters=details["converters"],
-                usecols=details["cols"].keys()
-                if Model != Role
-                else list(details["cols"].keys())[1:],
+                usecols=(
+                    details["cols"].keys()
+                    if model != Role
+                    else list(details["cols"].keys())[1:]
+                ),
             )
 
             df = pd.DataFrame()
+            mem_limit = self.get_memory_limit()
 
             # Load tsv chunkwise into dataframe to manage memory usage
             for i, chunk in enumerate(chunks):
                 df = pd.concat([df, pd.DataFrame(chunk)], ignore_index=True)
 
                 df_mem = df.memory_usage(deep=True).sum() / 1024**3
-                avail_mem = self.get_memory_limit()
-                self.stdout.write(
-                    f"Dataframe used {round(df_mem, 2)}GB/{round(avail_mem, 2)}GB"
-                )
+                logger.info("Dataframe used %.2fGB/%.2fGB", df_mem, mem_limit)
 
-                # Store and reset df if next chunk supasses allowed memory usage
-                if df_mem + df_mem / (i + 1) > avail_mem * 0.5:
-                    self.store_dataframe(df, Model, details)
+                # Store and reset df if next chunk surpasses allowed memory usage
+                if df_mem + df_mem / (i + 1) > mem_limit * 0.5:
+                    self.store_dataframe(df, model, details)
+                    logger.info(
+                        "Loaded %d/%d (%.2f%%) rows",
+                        df.shape[0],
+                        total_rows,
+                        df.shape[0] / total_rows * 100,
+                    )
                     df = df.iloc[0:0]
 
-            self.store_dataframe(df, Model, details)
+            self.store_dataframe(df, model, details)
 
     def populate_database(self, table: str) -> None:
         """
@@ -254,4 +273,4 @@ class Command(BaseCommand):
                 if not table or table == model:
                     self.populate_table(getattr(imdb.models, model), details)
         except Exception as e:
-            self.stderr.write(self.style.ERROR(e))
+            logger.error(e)
